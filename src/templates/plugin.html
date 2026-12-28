@@ -29,11 +29,12 @@
         const pluginInstanceName ='{{ plugin_instance }}';
         const loadPluginSettings = pluginInstanceName != '';
         const styleSettings = {{ style_settings | default(false) | tojson }};
-        const refreshSettings = {{ refresh_settings | tojson if refresh_settings else {} }};
+        let refreshSettings = {{ refresh_settings | tojson if refresh_settings else {} }};
 
         let uploadedFiles = {};
 
         // Initialize refresh settings managers
+        const addRefreshManager = createRefreshSettingsManager('scheduleModal', 'add');
         let editRefreshManager = null;
         {% if plugin_instance %}
         editRefreshManager = createRefreshSettingsManager('refreshSettingsModal', 'edit');
@@ -54,6 +55,7 @@
 
                 const result = await response.json();
                 if (response.ok) {
+                    refreshSettings = result.refresh;
                     showResponseModal('success', `Success! ${result.message}`);
                 } else {
                     throw new Error(result.error || 'Failed to update refresh settings');
@@ -85,11 +87,15 @@
 
             if (action == "add_to_playlist"){
                 url = '{{ url_for("playlist.add_plugin") }}';
-                const scheduleFormData = new FormData(scheduleForm);
-                const scheduleData = {};
-                for (const [key, value] of scheduleFormData.entries()) {
-                    scheduleData[key] = value;
+                const scheduleData = addRefreshManager.getFormData();
+                const validation = addRefreshManager.validate(scheduleData);
+                if (!validation.valid) {
+                    loadingIndicator.style.display = 'none';
+                    showResponseModal('failure', validation.error);
+                    return;
                 }
+                scheduleData.playlist = scheduleForm.elements.playlist.value;
+                scheduleData.instance_name = scheduleForm.elements.instance_name.value;
                 formData.append("refresh_settings", JSON.stringify(scheduleData));
                 clearFormOnSubmit = true
             } else if (action == "update_instance") {
@@ -121,6 +127,7 @@
                     });
                     if (action == "add_to_playlist"){
                         scheduleForm.reset()
+                        addRefreshManager.setTimes([''])
                     }
                 }
             } catch (error) {

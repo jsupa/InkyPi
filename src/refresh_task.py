@@ -1,10 +1,9 @@
 import threading
-import time
 import os
 import logging
 import psutil
 import pytz
-from datetime import datetime, timezone
+from datetime import datetime
 from plugins.plugin_registry import get_plugin_instance
 from utils.image_utils import compute_image_hash
 from model import RefreshInfo, PlaylistManager
@@ -46,37 +45,29 @@ class RefreshTask:
             logger.info("Stopping refresh task")
             self.thread.join()
 
+    def _wait_seconds(self):
+        """Align clock checks to minute boundaries, independently of playlist rotation."""
+        cycle = self.device_config.get_config("plugin_cycle_interval_seconds", default=3600)
+        manager = self.device_config.get_playlist_manager()
+        if not any(plugin.scheduled_times() for playlist in manager.playlists for plugin in playlist.plugins):
+            return cycle
+        now = self._get_current_datetime()
+        wait = 60 - now.second - now.microsecond / 1_000_000
+        # A mixed playlist may also have an interval deadline within this minute.
+        latest = self.device_config.get_refresh_info().get_refresh_datetime()
+        if latest:
+            remaining = cycle - (now - latest).total_seconds()
+            if remaining > 0:
+                wait = min(wait, remaining)
+        return wait
+
     def _run(self):
-        """Background task that manages the periodic refresh of the display.
-
-        This function runs in a loop, sleeping for a configured duration (`plugin_cycle_interval_seconds`) or until
-        manually triggered via `manual_update()`. Determines the next plugin to refresh based on active playlists and
-        updates the display accordingly.
-
-        Workflow:
-        1. Waits for the configured sleep duration or until notified of a manual update.
-        2. Checks if a manual update has been requested:
-        - If so, refreshes the specified plugin immediately.
-        3. Otherwise, determines the next plugin to refresh based on the active playlist and generates an image.
-        4. Compares the image hash with the last displayed image hash.
-        - If the image has changed, updates the display.
-        - If the image is the same, skips the refresh.
-        5. Updates the refresh metadata in the device configuration.
-        6. Repeats the process until `stop()` is called.
-
-        Handles any exceptions that occur during the refresh process and ensures the refresh event is set 
-        to indicate completion.
-
-        Exceptions:
-        - Captures and logs any unexpected errors during execution to prevent the thread from exiting.
-        """
+        """Wait for a clock tick, playlist cycle, config change or manual update."""
         while True:
             try:
                 with self.condition:
-                    sleep_time = self.device_config.get_config("plugin_cycle_interval_seconds", default=60*60)
-
-                    # Wait for sleep_time or until notified
-                    self.condition.wait(timeout=sleep_time)
+                    if self.running and not self.manual_update_request:
+                        self.condition.wait(timeout=self._wait_seconds())
                     self.refresh_result = {}
                     self.refresh_event.clear()
 
@@ -95,14 +86,10 @@ class RefreshTask:
                         refresh_action = self.manual_update_request
                         self.manual_update_request = ()
                     else:
-
-                        if self.device_config.get_config("log_system_stats"):
-                            self.log_system_stats()
-
-                        # handle refresh based on playlists
-                        logger.info(f"Running interval refresh check. | current_time: {current_dt.strftime('%Y-%m-%d %H:%M:%S')}")
                         playlist, plugin_instance = self._determine_next_plugin(playlist_manager, latest_refresh, current_dt)
                         if plugin_instance:
+                            if self.device_config.get_config("log_system_stats"):
+                                self.log_system_stats()
                             refresh_action = PlaylistRefresh(playlist, plugin_instance)
 
                     if refresh_action:
@@ -173,20 +160,31 @@ class RefreshTask:
             logger.info(f"Active playlist '{playlist.name}' has no plugins.")
             return None, None
 
-        latest_refresh_dt = latest_refresh_info.get_refresh_datetime()
-        plugin_cycle_interval = self.device_config.get_config("plugin_cycle_interval_seconds", default=3600)
-        should_refresh = PlaylistManager.should_refresh(latest_refresh_dt, plugin_cycle_interval, current_dt)
+        # A scheduled refresh takes priority even if the global cycle isn't due.
+        for index, plugin in enumerate(playlist.plugins):
+            if plugin.scheduled_times() and plugin.should_refresh(current_dt):
+                playlist.current_plugin_index = index
+                return playlist, plugin
 
-        if not should_refresh:
-            latest_refresh_str = latest_refresh_dt.strftime('%Y-%m-%d %H:%M:%S') if latest_refresh_dt else "None"
-            logger.info(f"Not time to update display. | latest_update: {latest_refresh_str} | plugin_cycle_interval: {plugin_cycle_interval}")
+        latest = latest_refresh_info.get_refresh_datetime()
+        cycle = self.device_config.get_config("plugin_cycle_interval_seconds", default=3600)
+        if not PlaylistManager.should_refresh(latest, cycle, current_dt):
             return None, None
 
-        plugin = playlist.get_next_plugin()
-        logger.info(f"Determined next plugin. | active_playlist: {playlist.name} | plugin_instance: {plugin.name}")
+        # Rotate cached images as usual. Don't generate a scheduled image early
+        # or re-display an unchanged single scheduled plugin on each clock tick.
+        for _ in playlist.plugins:
+            plugin = playlist.get_next_plugin()
+            if plugin.scheduled_times():
+                if not plugin.latest_refresh_time:
+                    continue
+                if (latest_refresh_info.playlist == playlist.name
+                        and latest_refresh_info.plugin_id == plugin.plugin_id
+                        and latest_refresh_info.plugin_instance == plugin.name):
+                    continue
+            return playlist, plugin
+        return None, None
 
-        return playlist, plugin
-    
     def log_system_stats(self):
         metrics = {
             'cpu_percent': psutil.cpu_percent(interval=1),

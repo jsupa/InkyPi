@@ -1,6 +1,7 @@
 from flask import Blueprint, request, jsonify, current_app, render_template, send_from_directory
 from plugins.plugin_registry import get_plugin_instance
 from utils.app_utils import resolve_path, handle_request_files, parse_form
+from utils.time_utils import parse_refresh_settings
 from refresh_task import ManualRefresh, PlaylistRefresh
 import json
 import os
@@ -55,6 +56,7 @@ def plugin_page(plugin_id):
                 template_params["plugin_instance"] = plugin_instance_name
                 template_params["refresh_settings"] = plugin_instance.refresh
 
+            template_params["device_timezone"] = device_config.get_config("timezone", default="UTC")
             template_params["playlists"] = playlist_manager.get_playlist_names()
         except Exception as e:
             logger.exception("EXCEPTION CAUGHT: " + str(e))
@@ -172,21 +174,11 @@ def update_plugin_instance(instance_name):
 
         # Handle refresh settings if provided
         refresh_settings_json = form_data.pop("refresh_settings", None)
-        if refresh_settings_json:
-            from utils.time_utils import calculate_seconds
-            refresh_settings = json.loads(refresh_settings_json)
-            refresh_type = refresh_settings.get('refreshType')
-
-            if refresh_type == "interval":
-                unit = refresh_settings.get('unit')
-                interval = refresh_settings.get('interval')
-                if unit and interval:
-                    refresh_interval_seconds = calculate_seconds(int(interval), unit)
-                    plugin_instance.refresh = {"interval": refresh_interval_seconds}
-            elif refresh_type == "scheduled":
-                refresh_time = refresh_settings.get('refreshTime')
-                if refresh_time:
-                    plugin_instance.refresh = {"scheduled": refresh_time}
+        if refresh_settings_json is not None:
+            try:
+                plugin_instance.refresh = parse_refresh_settings(json.loads(refresh_settings_json))
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
 
         # Only update plugin settings if there's actual data (not just refresh settings)
         plugin_settings = form_data
@@ -196,9 +188,11 @@ def update_plugin_instance(instance_name):
             plugin_instance.settings = plugin_settings
 
         device_config.write_config()
+        if refresh_settings_json is not None:
+            current_app.config["REFRESH_TASK"].signal_config_change()
     except Exception as e:
         return jsonify({"error": f"An error occurred: {str(e)}"}), 500
-    return jsonify({"success": True, "message": f"Updated plugin instance {instance_name}."})
+    return jsonify({"success": True, "refresh": plugin_instance.refresh, "message": f"Updated plugin instance {instance_name}."})
 
 @plugin_bp.route('/display_plugin_instance', methods=['POST'])
 def display_plugin_instance():

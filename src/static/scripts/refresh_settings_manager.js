@@ -17,7 +17,7 @@ class RefreshSettingsManager {
         this.radioInterval = null;
         this.radioScheduled = null;
         this.inputInterval = null;
-        this.inputScheduled = null;
+        this.times = null;
         this.selectUnit = null;
         this.groupInterval = null;
         this.groupScheduled = null;
@@ -41,7 +41,7 @@ class RefreshSettingsManager {
         this.radioInterval = document.getElementById(`${this.prefix}-refresh-interval`);
         this.radioScheduled = document.getElementById(`${this.prefix}-refresh-scheduled`);
         this.inputInterval = document.getElementById(`${this.prefix}-interval`);
-        this.inputScheduled = document.getElementById(`${this.prefix}-scheduled`);
+        this.times = document.getElementById(`${this.prefix}-times`);
         this.selectUnit = document.getElementById(`${this.prefix}-unit`);
         this.groupInterval = document.getElementById(`${this.prefix}-group-interval`);
         this.groupScheduled = document.getElementById(`${this.prefix}-group-scheduled`);
@@ -72,24 +72,44 @@ class RefreshSettingsManager {
             });
         }
 
-        // Click anywhere in scheduled group → activate scheduled
-        if (this.groupScheduled) {
-            this.groupScheduled.addEventListener('click', (e) => {
-                if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-                activateGroup(this.radioScheduled, this.inputScheduled);
-            });
-        }
-
-        // Clicking radio buttons → focus inputs
         this.radioInterval.addEventListener('click', () => activateGroup(this.radioInterval, this.inputInterval));
-        this.radioScheduled.addEventListener('click', () => activateGroup(this.radioScheduled, this.inputScheduled));
-
-        // Focusing inputs → auto-select their radio
-        this.inputInterval.addEventListener('focus', () => (this.radioInterval.checked = true));
-        this.inputScheduled.addEventListener('focus', () => (this.radioScheduled.checked = true));
-        if (this.selectUnit) {
-            this.selectUnit.addEventListener('focus', () => (this.radioInterval.checked = true));
+        this.radioScheduled.addEventListener('click', () => activateGroup(this.radioScheduled, this.times.querySelector('input')));
+        for (const input of [this.inputInterval, this.selectUnit]) {
+            input.addEventListener('focus', () => (this.radioInterval.checked = true));
         }
+        this.times.addEventListener('change', () => this.updateRemoveButtons());
+        this.times.addEventListener('focusin', () => (this.radioScheduled.checked = true));
+        this.groupScheduled.querySelector('.schedule-add').addEventListener('click', () => {
+            this.radioScheduled.checked = true;
+            const row = this.times.firstElementChild.cloneNode(true);
+            row.querySelector('input').value = '';
+            this.times.append(row);
+            this.updateRemoveButtons();
+            row.querySelector('input').focus();
+        });
+        this.times.addEventListener('click', event => {
+            if (!event.target.matches('.schedule-remove')) return;
+            event.target.closest('.schedule-row').remove();
+            this.updateRemoveButtons();
+        });
+    }
+
+    updateRemoveButtons() {
+        this.times.querySelectorAll('button').forEach(button => {
+            button.hidden = this.times.childElementCount === 1;
+            const value = button.previousElementSibling.value;
+            button.setAttribute('aria-label', value ? 'Remove ' + value : 'Remove time');
+        });
+    }
+
+    setTimes(values) {
+        const template = this.times.firstElementChild;
+        this.times.replaceChildren(...values.map(value => {
+            const row = template.cloneNode(true);
+            row.querySelector('input').value = value;
+            return row;
+        }));
+        this.updateRemoveButtons();
     }
 
     /**
@@ -113,11 +133,15 @@ class RefreshSettingsManager {
 
     /**
      * Prepopulate form with existing refresh settings
-     * @param {Object} refreshSettings - Refresh settings object {interval: number} or {scheduled: string}
+     * @param {Object} refreshSettings - Refresh settings object {interval: number} or {scheduled: string|string[]}
      */
     prepopulate(refreshSettings) {
         if (!refreshSettings) return;
 
+        this.inputInterval.value = '';
+        this.selectUnit.value = 'minute';
+        const times = refreshSettings.scheduled || '';
+        this.setTimes(Array.isArray(times) && times.length ? times : [times]);
         if (refreshSettings.interval) {
             const { value, unit } = this.secondsToUnit(refreshSettings.interval);
             this.radioInterval.checked = true;
@@ -125,23 +149,22 @@ class RefreshSettingsManager {
             this.selectUnit.value = unit;
         } else if (refreshSettings.scheduled) {
             this.radioScheduled.checked = true;
-            this.inputScheduled.value = refreshSettings.scheduled;
         }
     }
 
     /**
      * Get current form values as an object
-     * @returns {{refreshType: string, interval?: string, unit?: string, refreshTime?: string}}
+     * @returns {{refreshType: string, interval?: string, unit?: string, refreshTimes?: string[]}}
      */
     getFormData() {
-        const refreshType = document.querySelector(`input[name="refreshType"]:checked`)?.value;
+        const refreshType = this.modal.querySelector(`input[name="refreshType"]:checked`)?.value;
         const data = { refreshType };
 
         if (refreshType === 'interval') {
             data.interval = this.inputInterval.value;
             data.unit = this.selectUnit.value;
         } else if (refreshType === 'scheduled') {
-            data.refreshTime = this.inputScheduled.value;
+            data.refreshTimes = Array.from(this.times.querySelectorAll('input'), field => field.value).sort();
         }
 
         return data;
@@ -165,8 +188,11 @@ class RefreshSettingsManager {
                 return { valid: false, error: 'Please select a time unit' };
             }
         } else if (data.refreshType === 'scheduled') {
-            if (!data.refreshTime) {
-                return { valid: false, error: 'Please select a refresh time' };
+            if (!data.refreshTimes.length || data.refreshTimes.some(value => !value)) {
+                return { valid: false, error: 'Choose a time for every row or remove empty rows' };
+            }
+            if (new Set(data.refreshTimes).size !== data.refreshTimes.length) {
+                return { valid: false, error: 'Each daily time must be different' };
             }
         }
 

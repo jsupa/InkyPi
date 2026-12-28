@@ -293,40 +293,29 @@ class PluginInstance:
         for key, value in updated_data.items():
             setattr(self, key, value)
 
+    def scheduled_times(self):
+        times = self.refresh.get("scheduled", [])
+        return [times] if isinstance(times, str) else times
+
     def should_refresh(self, current_time):
-        """Checks whether the plugin should be refreshed based on its refresh settings and the current time."""
-        latest_refresh_dt = self.get_latest_refresh_dt()
-        if not latest_refresh_dt:
+        """Compare scheduled slots in device wall time, intervals in elapsed time."""
+        latest = self.get_latest_refresh_dt()
+        times = self.scheduled_times()
+        if times:
+            now = current_time.strftime("%H:%M")
+            if not latest:
+                return now in times
+            if latest.tzinfo and current_time.tzinfo:
+                latest = latest.astimezone(current_time.tzinfo)
+            # Ignore the UTC offset so a repeated hour in autumn runs only once.
+            previous = latest.strftime("%Y-%m-%d %H:%M")
+            today = current_time.strftime("%Y-%m-%d ")
+            return any(slot <= now and previous < today + slot for slot in times)
+
+        if not latest:
             return True
-
-        # Check for interval-based refresh
-        if "interval" in self.refresh:
-            interval = self.refresh.get("interval")
-            if interval and (current_time - latest_refresh_dt) >= timedelta(seconds=interval):
-                return True
-
-        # Check for scheduled refresh (HH:MM format)
-        if "scheduled" in self.refresh:
-            scheduled_time_str = self.refresh.get("scheduled")
-            latest_refresh_str = latest_refresh_dt.strftime("%H:%M")
-
-            # If the latest refresh is before the scheduled time today
-            if latest_refresh_str < scheduled_time_str:
-                return True
-        
-        if "scheduled" in self.refresh:
-            scheduled_time_str = self.refresh.get("scheduled")
-            scheduled_time = datetime.strptime(scheduled_time_str, "%H:%M").time()
-            
-            latest_refresh_date = latest_refresh_dt.date()
-            current_date = current_time.date()
-
-            # Determine if a refresh is needed based on scheduled time and last refresh
-            if (latest_refresh_date < current_date and current_time.time() >= scheduled_time) or \
-            (latest_refresh_date == current_date and latest_refresh_dt.time() < scheduled_time <= current_time.time()):
-                return True
-
-        return False
+        interval = self.refresh.get("interval")
+        return bool(interval and (current_time - latest).total_seconds() >= interval)
 
     def get_image_path(self):
         """Formats the image path for this plugin instance."""

@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify, current_app, render_template
-from utils.time_utils import calculate_seconds
+from utils.time_utils import parse_refresh_settings
 import json
 from datetime import datetime, timedelta
 import os
@@ -18,7 +18,11 @@ def add_plugin():
 
     try:
         plugin_settings = parse_form(request.form)
-        refresh_settings = json.loads(plugin_settings.pop("refresh_settings"))
+        try:
+            refresh_settings = json.loads(plugin_settings.pop("refresh_settings", "{}"))
+            refresh_config = parse_refresh_settings(refresh_settings)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         plugin_id = plugin_settings.pop("plugin_id")
 
         playlist = refresh_settings.get('playlist')
@@ -29,27 +33,9 @@ def add_plugin():
             return jsonify({"error": "Instance name is required"}), 400
         if not all(char.isalpha() or char.isspace() or char.isnumeric() for char in instance_name):
             return jsonify({"error": "Instance name can only contain alphanumeric characters and spaces"}), 400
-        refresh_type = refresh_settings.get('refreshType')
-        if not refresh_type or refresh_type not in ["interval", "scheduled"]:
-            return jsonify({"error": "Refresh type is required"}), 400
-
         existing = playlist_manager.find_plugin(plugin_id, instance_name)
         if existing:
             return jsonify({"error": f"Plugin instance '{instance_name}' already exists"}), 400
-
-        if refresh_type == "interval":
-            unit, interval = refresh_settings.get('unit'), refresh_settings.get("interval")
-            if not unit or unit not in ["minute", "hour", "day"]:
-                return jsonify({"error": "Refresh interval unit is required"}), 400
-            if not interval:
-                return jsonify({"error": "Refresh interval is required"}), 400
-            refresh_interval_seconds = calculate_seconds(int(interval), unit)
-            refresh_config = {"interval": refresh_interval_seconds}
-        else:
-            refresh_time = refresh_settings.get('refreshTime')
-            if not refresh_settings.get('refreshTime'):
-                return jsonify({"error": "Refresh time is required"}), 400
-            refresh_config = {"scheduled": refresh_time}
 
         plugin_settings.update(handle_request_files(request.files))
         plugin_dict = {
@@ -63,6 +49,7 @@ def add_plugin():
             return jsonify({"error": "Failed to add to playlist"}), 500
 
         device_config.write_config()
+        refresh_task.signal_config_change()
     except Exception as e:
         return jsonify({"error": f"An error occurred: {str(e)}"}), 500
     return jsonify({"success": True, "message": "Scheduled refresh configured."})
@@ -78,6 +65,7 @@ def playlists():
         'playlist.html',
         playlist_config=playlist_manager.to_dict(),
         refresh_info=refresh_info.to_dict(),
+        device_timezone=device_config.get_config("timezone", default="UTC"),
         plugins={p["id"]: p for p in plugins_list}
     )
 
